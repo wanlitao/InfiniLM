@@ -79,6 +79,14 @@ public:
         std::optional<std::vector<size_t>> image_req_ids;
         /// Flattened [start, end) visual token ranges in the packed language sequence.
         std::optional<std::vector<size_t>> visual_token_ranges;
+        /// Encoder-free image patch 2D coordinates `[num_valid_patches, 2]`.
+        std::optional<std::vector<infinilm::runtime::Tensor>> image_position_ids;
+        /// Encoder-free raw audio frames `[num_valid_frames, audio_embed_dim]`.
+        std::optional<std::vector<infinilm::runtime::Tensor>> input_features;
+        /// Audio placeholder bounds, shape `[2]` per audio input.
+        std::optional<std::vector<infinilm::runtime::Tensor>> audio_bound;
+        /// Request id for each audio input among a batch.
+        std::optional<std::vector<size_t>> audio_req_ids;
         /// Target model hidden states for draft/MTP models.
         std::optional<infinilm::runtime::Tensor> target_hidden_states;
         /// Sample logits at every packed input position instead of one token per request.

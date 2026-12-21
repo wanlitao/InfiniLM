@@ -443,6 +443,10 @@ InferEngine::Input::to_model_input(
         to_device_vec(image_grid_thw),
         image_req_ids,
         visual_token_ranges,
+        to_device_vec(image_position_ids),
+        to_device_vec(input_features),
+        to_device_vec(audio_bound),
+        audio_req_ids,
         preserve_target_hidden_device
             ? target_hidden_states
             : to_device(target_hidden_states),

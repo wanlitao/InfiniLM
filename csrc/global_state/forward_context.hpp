@@ -60,6 +60,9 @@ struct AttentionMetadata {
     // Compiler-only warmup probe; cleared before recording and restored with metadata.
     bool *static_decode_recordable = nullptr;
     std::optional<StaticPrefillHostDescription> static_prefill_host;
+    /// Optional additive attention bias for multimodal blocks. When present,
+    /// only opt-in model layers consume it; existing models ignore the field.
+    std::optional<infinilm::runtime::Tensor> multimodal_attention_bias;
 
     AttentionMetadata() = default;
 
