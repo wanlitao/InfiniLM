@@ -12,7 +12,13 @@ def model_path():
 
 
 def device_name():
-    return os.environ.get("GEMMA4_UNIFIED_DEVICE", "musa")
+    from infinilm.base_config import BaseConfig
+
+    config = object.__new__(BaseConfig)
+    config.backend = "cpp"
+    config._auto_detected_device = None
+    requested = os.environ.get("GEMMA4_UNIFIED_DEVICE", "metax").strip() or "metax"
+    return config.get_device_str(requested)
 
 
 def max_new_tokens():
