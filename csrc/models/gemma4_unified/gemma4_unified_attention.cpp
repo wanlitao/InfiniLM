@@ -10,9 +10,12 @@
 #include "runtime/runtime.hpp"
 #include "runtime/utils.hpp"
 
+#include <base/add.h>
 #include <base/fill.h>
 #include <base/gemm.h>
 #include <base/reshape_and_cache_flash.h>
+#include <base/tril.h>
+#include <base/triu.h>
 
 #include <algorithm>
 #include <cmath>
@@ -328,7 +331,21 @@ infinilm::runtime::Tensor Gemma4UnifiedAttention::forward_static_(
         if (!can_use_masked_prefill_(q, positions, forward_context)) {
             throw std::invalid_argument("gemma4_unified vision prefill requires a single uncached request");
         }
-        auto attn_output = masked_prefill_attention_(runtime, q, k, v, forward_context);
+        auto attn_output = masked_prefill_attention_(
+            runtime, q, k, v, forward_context.attn_metadata.multimodal_attention_bias.value(),
+            forward_context);
+        return o_proj_->forward(runtime, attn_output);
+    }
+    // Flat static caches have no paged FlashAttention prefill provider for
+    // finite windows on every backend (e.g. Mars). Compute the causal sliding
+    // window directly with the same per-head path used for multimodal masks.
+    if (attention_backend_ == backends::AttentionBackend::STATIC_ATTN
+        && layer_spec_.type == LayerType::kSliding && seq_len > 1) {
+        if (!can_use_masked_prefill_(q, positions, forward_context)) {
+            throw std::invalid_argument("gemma4_unified sliding prefill requires a single uncached request");
+        }
+        auto bias = build_sliding_attention_bias_(runtime, seq_len, q_raw->dtype());
+        auto attn_output = masked_prefill_attention_(runtime, q, k, v, bias, forward_context);
         return o_proj_->forward(runtime, attn_output);
     }
     auto q_mut = q;
@@ -378,7 +395,9 @@ infinilm::runtime::Tensor Gemma4UnifiedAttention::forward_paged_(
         if (!can_use_masked_prefill_(q, positions, forward_context)) {
             throw std::invalid_argument("gemma4_unified vision prefill requires a single uncached request");
         }
-        auto attn_output = masked_prefill_attention_(runtime, q, k, v, forward_context);
+        auto attn_output = masked_prefill_attention_(
+            runtime, q, k, v, forward_context.attn_metadata.multimodal_attention_bias.value(),
+            forward_context);
         return o_proj_->forward(runtime, attn_output);
     }
     auto q_mut = q;
@@ -493,17 +512,46 @@ void Gemma4UnifiedAttention::update_kv_cache_for_prefill_(
     }
 }
 
+infinilm::runtime::Tensor Gemma4UnifiedAttention::build_sliding_attention_bias_(
+    infinilm::runtime::Runtime &runtime,
+    size_t seq_len,
+    const infinilm::runtime::DataType &dtype) const {
+    if (seq_len == 0 || layer_spec_.sliding_window == 0
+        || layer_spec_.sliding_window > static_cast<size_t>(std::numeric_limits<int64_t>::max())) {
+        throw std::invalid_argument("gemma4_unified sliding attention bias geometry is invalid");
+    }
+    const auto device = runtime.device().type();
+    constexpr auto policy = infinilm::execution::RecordingPolicy::DeviceOnly;
+    const double negative_infinity = -std::numeric_limits<double>::infinity();
+    auto future = infinilm::runtime::Tensor::empty(runtime, {seq_len, seq_len}, dtype);
+    infinilm::execution::submit<infini::ops::Fill>(
+        runtime, policy, infini::ops::Fill::DefaultConfig(device), future, negative_infinity, future);
+    infinilm::execution::submit<infini::ops::Triu>(
+        runtime, policy, infini::ops::Triu::DefaultConfig(device), future, int64_t{1}, future);
+    auto past = infinilm::runtime::Tensor::empty(runtime, {seq_len, seq_len}, dtype);
+    infinilm::execution::submit<infini::ops::Fill>(
+        runtime, policy, infini::ops::Fill::DefaultConfig(device), past, negative_infinity, past);
+    infinilm::execution::submit<infini::ops::Tril>(
+        runtime, policy, infini::ops::Tril::DefaultConfig(device), past,
+        -static_cast<int64_t>(layer_spec_.sliding_window), past);
+    auto bias = infinilm::runtime::Tensor::empty(runtime, {seq_len, seq_len}, dtype);
+    infinilm::execution::submit<infini::ops::Add>(
+        runtime, policy, infini::ops::Add::DefaultConfig(device), future, past, bias);
+    INFINILM_TRACE_OP(Add, bias);
+    return bias;
+}
+
 infinilm::runtime::Tensor Gemma4UnifiedAttention::masked_prefill_attention_(
     infinilm::runtime::Runtime &runtime,
     const infinilm::runtime::Tensor &q_reshaped,
     const infinilm::runtime::Tensor &k_reshaped,
     const infinilm::runtime::Tensor &v_reshaped,
+    const infinilm::runtime::Tensor &attention_bias,
     infinilm::global_state::ForwardContext &forward_context) const {
-    const auto &metadata = forward_context.attn_metadata;
-    if (!metadata.multimodal_attention_bias.has_value()) {
+    const auto &bias = attention_bias;
+    if (!bias) {
         throw std::logic_error("gemma4_unified masked prefill requires an attention bias");
     }
-    const auto &bias = *metadata.multimodal_attention_bias;
     const size_t seq_len = q_reshaped->shape().size() == 4 ? q_reshaped->size(1) : q_reshaped->size(0);
     if (bias->ndim() != 2 || bias->size(0) != seq_len || bias->size(1) != seq_len
         || bias->dtype() != q_reshaped->dtype() || bias->device() != runtime.device()) {

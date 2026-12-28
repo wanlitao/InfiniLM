@@ -97,7 +97,13 @@ private:
         const infinilm::runtime::Tensor &q_reshaped,
         const infinilm::runtime::Tensor &k_reshaped,
         const infinilm::runtime::Tensor &v_reshaped,
+        const infinilm::runtime::Tensor &attention_bias,
         infinilm::global_state::ForwardContext &forward_context) const;
+
+    infinilm::runtime::Tensor build_sliding_attention_bias_(
+        infinilm::runtime::Runtime &runtime,
+        size_t seq_len,
+        const infinilm::runtime::DataType &dtype) const;
 
     void update_kv_cache_for_prefill_(infinilm::runtime::Runtime &runtime,
                                       const infinilm::runtime::Tensor &k_permuted,
