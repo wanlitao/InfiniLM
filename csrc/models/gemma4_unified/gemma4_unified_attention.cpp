@@ -106,13 +106,23 @@ infinilm::runtime::Tensor Gemma4UnifiedNoScaleRMSNorm::forward(infinilm::runtime
         || x->dtype() != unit_weight_->dtype()) {
         throw std::invalid_argument("gemma4_unified no-scale RMSNorm input is invalid");
     }
-    auto out = infinilm::runtime::Tensor::empty(runtime, x->shape(), x->dtype());
+    // Native RmsNorm providers only accept 2-D/3-D rows; flatten leading
+    // dimensions and restore the original shape afterwards.
+    const auto shape = x->shape();
+    const size_t dim = shape.back();
+    const size_t rows = x->numel() / dim;
+    auto input = x;
+    if (!input->is_contiguous()) {
+        input = input->contiguous(runtime);
+    }
+    auto flat_input = input->view({rows, dim});
+    auto flat_out = infinilm::runtime::Tensor::empty(runtime, {rows, dim}, x->dtype());
     infinilm::execution::submit<infini::ops::RmsNorm>(
         runtime, infinilm::execution::RecordingPolicy::DeviceOnly,
         infini::ops::RmsNorm::DefaultConfig(runtime.device().type()),
-        x, unit_weight_, static_cast<float>(eps_), out);
-    INFINILM_TRACE_OP(RMSNorm, out);
-    return out;
+        flat_input, unit_weight_, static_cast<float>(eps_), flat_out);
+    INFINILM_TRACE_OP(RMSNorm, flat_out);
+    return flat_out->view(shape);
 }
 
 Gemma4UnifiedAttention::Gemma4UnifiedAttention(infinilm::runtime::Runtime &runtime,
@@ -281,8 +291,12 @@ infinilm::runtime::Tensor Gemma4UnifiedAttention::forward_static_(
     const auto &dtype = q_raw->dtype();
     auto q = q_raw->view({batch_size, seq_len, num_attention_heads_, head_dim_});
     auto k = k_raw->view({batch_size, seq_len, num_key_value_heads_, head_dim_});
-    q = q_norm_->forward(runtime, q);
-    k = k_norm_->forward(runtime, k);
+    // Native RmsNorm providers only accept 2-D/3-D rows; normalize the
+    // flattened [batch * seq, heads, head_dim] view and restore 4-D after.
+    q = q_norm_->forward(runtime, q->view({batch_size * seq_len, num_attention_heads_, head_dim_}));
+    q = q->view({batch_size, seq_len, num_attention_heads_, head_dim_});
+    k = k_norm_->forward(runtime, k->view({batch_size * seq_len, num_key_value_heads_, head_dim_}));
+    k = k->view({batch_size, seq_len, num_key_value_heads_, head_dim_});
 
     auto pos_shape = positions->shape();
     infinilm::runtime::Tensor pos_ids = positions;
