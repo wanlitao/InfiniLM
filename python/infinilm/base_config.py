@@ -178,7 +178,7 @@ class BaseConfig:
             type=str,
             default="auto",
             help=(
-                "device platform: auto, cpu, nvidia, metax, moore, iluvatar, "
+                "device platform: auto, cpu, nvidia, mars, metax, moore, iluvatar, "
                 "cambricon, ascend, hygon, or backend name "
                 "(cuda/mlu/musa/npu)"
             ),
@@ -519,6 +519,7 @@ class BaseConfig:
                 "cambricon",
                 "ascend",
                 "moore",
+                "mars",
                 "metax",
                 "hygon",
                 "iluvatar",
@@ -550,7 +551,8 @@ class BaseConfig:
             ("cambricon", ["cnmon"]),
             ("ascend", ["npu-smi"]),
             ("moore", ["mthreads-gmi"]),
-            ("metax", ["mx-smi", "ht-smi"]),
+            ("mars", ["ht-smi"]),
+            ("metax", ["mx-smi"]),
             ("hygon", ["hy-smi"]),
             ("iluvatar", ["ixsmi"]),
             ("nvidia", ["nvidia-smi"]),
@@ -575,6 +577,7 @@ class BaseConfig:
             "nvidia": "cuda",
             "cambricon": "mlu",
             "ascend": "npu",
+            "mars": "mars",
             "metax": "metax",
             "moore": "musa",
             "iluvatar": "iluvatar",
