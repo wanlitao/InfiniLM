@@ -196,7 +196,7 @@ void Gemma4UnifiedModel::apply_image_embeddings(
     }
     std::vector<int64_t> offsets;
     if (input.input_offsets.has_value()) {
-        offsets = read_int_metadata(runtime, *input.input_offsets.value(), "input_offsets");
+        offsets = read_int_metadata(runtime, input.input_offsets.value(), "input_offsets");
     } else {
         offsets = {0, static_cast<int64_t>(total_tokens)};
     }
@@ -264,7 +264,7 @@ void Gemma4UnifiedModel::apply_audio_embeddings(
     }
     std::vector<int64_t> offsets;
     if (input.input_offsets.has_value()) {
-        offsets = read_int_metadata(runtime, *input.input_offsets.value(), "input_offsets");
+        offsets = read_int_metadata(runtime, input.input_offsets.value(), "input_offsets");
     } else {
         offsets = {0, static_cast<int64_t>(total_tokens)};
     }
@@ -389,7 +389,7 @@ infinilm::runtime::Tensor Gemma4UnifiedModel::forward(
             throw std::invalid_argument("gemma4_unified vision prefill requires packed [1, tokens, hidden] embeddings");
         }
         if (input.input_offsets.has_value()) {
-            const auto offsets = read_int_metadata(runtime, *input.input_offsets.value(), "input_offsets");
+            const auto offsets = read_int_metadata(runtime, input.input_offsets.value(), "input_offsets");
             if (offsets.size() != 2 || offsets[0] != 0
                 || offsets[1] != static_cast<int64_t>(embeds_shape[1])) {
                 throw std::invalid_argument("gemma4_unified vision prefill requires a single uncached request");
