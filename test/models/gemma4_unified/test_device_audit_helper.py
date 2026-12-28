@@ -74,9 +74,12 @@ def greedy_reference(model_path_value, messages, max_tokens):
     processor = AutoProcessor.from_pretrained(
         model_path_value, trust_remote_code=True
     )
+    # CPU is the default placement and avoids the optional accelerate package
+    # required by device_map="cpu".
     model = AutoModelForMultimodalLM.from_pretrained(
-        model_path_value, dtype="auto", device_map="cpu", trust_remote_code=True
+        model_path_value, dtype="auto", trust_remote_code=True
     )
+    model.to("cpu")
     model.eval()
     inputs = processor.apply_chat_template(
         messages,

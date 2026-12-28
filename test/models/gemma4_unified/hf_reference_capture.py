@@ -103,8 +103,9 @@ def load_model_and_processor(model_path, dtype_name, attn_implementation):
 
     processor = AutoProcessor.from_pretrained(model_path, trust_remote_code=True)
     dtype = getattr(torch, dtype_name)
+    # Do not pass device_map: CPU loading is the default and device_map requires
+    # the optional accelerate package, which is not installed on all hosts.
     common = {
-        "device_map": "cpu",
         "trust_remote_code": True,
         "attn_implementation": attn_implementation,
     }
@@ -112,10 +113,13 @@ def load_model_and_processor(model_path, dtype_name, attn_implementation):
         model = AutoModelForMultimodalLM.from_pretrained(
             model_path, dtype=dtype, **common
         )
-    except TypeError:
+    except TypeError as error:
+        if "dtype" not in str(error):
+            raise
         model = AutoModelForMultimodalLM.from_pretrained(
             model_path, torch_dtype=dtype, **common
         )
+    model.to("cpu")
     model.eval()
     return model, processor
 
