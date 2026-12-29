@@ -29,6 +29,7 @@ import os
 import pathlib
 import random
 import sys
+import time
 
 SCRIPT_DIR = pathlib.Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
@@ -509,6 +510,8 @@ def capture_hf_stages(model, inputs, position_ids, max_new_tokens, max_detailed_
 
     decode_logits = None
     next_token = int(torch.argmax(logits[0, -1]).item())
+    decode_source = None
+    cached_decode_error = None
     decode_error = None
     try:
         decode_inputs = {
@@ -535,9 +538,83 @@ def capture_hf_stages(model, inputs, position_ids, max_new_tokens, max_detailed_
                 model, use_cache=True, cache=cache, **decode_inputs
             )
             decode_logits = step_outputs.logits.detach().to("cpu")
-            stats["logits_decode_step0"] = tensor_stats(decode_logits)
+            decode_source = "cached_decode_step"
     except Exception as error:  # pragma: no cover - recording only
-        decode_error = f"{type(error).__name__}: {error}"
+        cached_decode_error = f"{type(error).__name__}: {error}"
+
+    if decode_logits is None:
+        # Fallback: teacher-force the next token through an uncached forward of
+        # the full sequence. The final-position logits are equivalent to a
+        # cached decode step while avoiding the cache/mask decode path that
+        # fails on some Transformers versions (see cached_decode_error).
+        try:
+            next_token_tensor = torch.full(
+                (1, 1),
+                next_token,
+                dtype=inputs["input_ids"].dtype,
+                device=inputs["input_ids"].device,
+            )
+            extended_input_ids = torch.cat(
+                [inputs["input_ids"], next_token_tensor], dim=-1
+            )
+            next_position = torch.full(
+                (position_ids.shape[0], 1),
+                seq_len,
+                dtype=position_ids.dtype,
+                device=position_ids.device,
+            )
+            extended_position_ids = torch.cat(
+                [position_ids, next_position], dim=-1
+            )
+            fallback_kwargs = {
+                "input_ids": extended_input_ids,
+                "position_ids": extended_position_ids,
+            }
+            if "attention_mask" in inputs:
+                attention_mask = inputs["attention_mask"]
+                fallback_kwargs["attention_mask"] = torch.cat(
+                    [
+                        attention_mask,
+                        torch.ones(
+                            (attention_mask.shape[0], 1),
+                            dtype=attention_mask.dtype,
+                            device=attention_mask.device,
+                        ),
+                    ],
+                    dim=-1,
+                )
+            if "mm_token_type_ids" in inputs:
+                mm_types = inputs["mm_token_type_ids"]
+                fallback_kwargs["mm_token_type_ids"] = torch.cat(
+                    [
+                        mm_types,
+                        torch.zeros(
+                            (mm_types.shape[0], 1),
+                            dtype=mm_types.dtype,
+                            device=mm_types.device,
+                        ),
+                    ],
+                    dim=-1,
+                )
+            with torch.inference_mode():
+                full_outputs = call_model(
+                    model, use_cache=False, **fallback_kwargs
+                )
+                decode_logits = (
+                    full_outputs.logits[:, -1:, :].detach().to("cpu")
+                )
+            decode_source = "uncached_extended_forward"
+        except Exception as error:  # pragma: no cover - recording only
+            fallback_error = f"{type(error).__name__}: {error}"
+            if cached_decode_error:
+                decode_error = (
+                    "cached decode failed: {}; uncached fallback failed: {}"
+                ).format(cached_decode_error, fallback_error)
+            else:
+                decode_error = fallback_error
+
+    if decode_logits is not None:
+        stats["logits_decode_step0"] = tensor_stats(decode_logits)
 
     payload = {"logits_prefill": logits}
     if decode_logits is not None:
@@ -548,6 +625,8 @@ def capture_hf_stages(model, inputs, position_ids, max_new_tokens, max_detailed_
         "detailed": detailed,
         "logits": logits,
         "decode_logits": decode_logits,
+        "decode_source": decode_source,
+        "cached_decode_error": cached_decode_error,
         "decode_error": decode_error,
         "next_token": next_token,
         "records": records,
@@ -777,6 +856,30 @@ def render_markdown(manifest):
         )
     lines.append("")
 
+    decode_cases = [
+        case
+        for case in manifest.get("cases", [])
+        if case.get("decode_step0_source") or case.get("decode_step0_error")
+    ]
+    if decode_cases:
+        lines.append("## Decode step0 logits capture")
+        lines.append("")
+        for case in decode_cases:
+            lines.append(
+                "- case `{}`: source=`{}` error=`{}`".format(
+                    case.get("index"),
+                    case.get("decode_step0_source"),
+                    case.get("decode_step0_error"),
+                )
+            )
+            if case.get("decode_step0_cached_error"):
+                lines.append(
+                    "  - cached decode error: `{}`".format(
+                        case["decode_step0_cached_error"]
+                    )
+                )
+        lines.append("")
+
     b1 = manifest.get("b1_v_order_probe")
     if b1:
         metrics = b1["metrics"]
@@ -826,6 +929,13 @@ def render_markdown(manifest):
         )
         lines.append("")
     return "\n".join(lines) + "\n"
+
+
+def _progress(message, start=None):
+    stamp = time.strftime("%H:%M:%S")
+    if start is not None:
+        stamp += " +{:6.1f}s".format(time.monotonic() - start)
+    print("[progress {}] {}".format(stamp, message), flush=True)
 
 
 def main(argv=None):
@@ -892,6 +1002,17 @@ def main(argv=None):
         "--report-name", default="hf_reference", help="Output basename."
     )
     args = parser.parse_args(argv)
+    progress_start = time.monotonic()
+    _progress(
+        "start: model={} cases={} detailed={} max_new_tokens={} attn={}".format(
+            args.model,
+            args.cases,
+            args.detailed_cases or "(auto)",
+            args.max_new_tokens,
+            args.attn_implementation,
+        ),
+        progress_start,
+    )
 
     selected_cases = parse_cases(args.cases, len(PROMPTS))
     if args.detailed_cases:
@@ -934,6 +1055,12 @@ def main(argv=None):
         "audit": audit_model_files(args.model),
         "cases": [],
     }
+    _progress(
+        "config/checkpoint audit: all_ok={} cases={} detailed_cases={}".format(
+            manifest["audit"]["all_ok"], selected_cases, detailed_cases
+        ),
+        progress_start,
+    )
 
     if not args.audit_only:
         import torch
@@ -946,27 +1073,62 @@ def main(argv=None):
             "python": sys.version.split()[0],
             "torch_threads": torch.get_num_threads(),
         }
+        _progress(
+            "loading HF model ({}, attn={}) ...".format(
+                args.dtype, args.attn_implementation
+            ),
+            progress_start,
+        )
         model, processor = load_model_and_processor(
             args.model, args.dtype, args.attn_implementation
         )
         language_model = get_language_model(model)
+        _progress("model loaded; tokenizing prompts ...", progress_start)
 
         # Prompt tokenization is identical to test_device_audit_helper.
         prompt_inputs = {}
-        for index in sorted(set(selected_cases) | set(detailed_cases) | {args.b1_case if args.b1_case is not None else selected_cases[0]}):
+        tokenize_indices = sorted(
+            set(selected_cases)
+            | set(detailed_cases)
+            | {
+                args.b1_case
+                if args.b1_case is not None
+                else selected_cases[0]
+            }
+        )
+        for index in tokenize_indices:
             prompt = PROMPTS[index]
             messages, inputs, _input_ids, position_ids = build_processor_inputs(
                 processor, prompt
             )
             prompt_inputs[index] = (prompt, messages, inputs, position_ids)
+        _progress(
+            "tokenized {} prompts".format(len(prompt_inputs)), progress_start
+        )
 
         v_norm_checks_all = []
         runtime_checks_collected = False
-        for index in selected_cases:
+        total_cases = len(selected_cases)
+        for case_position, index in enumerate(selected_cases, start=1):
+            case_tag = "[case {}/{} index={}]".format(
+                case_position, total_cases, index
+            )
             prompt, messages, inputs, position_ids = prompt_inputs[index]
             prompt_tokens = inputs["input_ids"][0].tolist()
+            _progress(
+                "{} greedy reference (prompt_tokens={}, max_new_tokens={}) ...".format(
+                    case_tag, len(prompt_tokens), args.max_new_tokens
+                ),
+                progress_start,
+            )
             greedy_tokens = greedy_reference_tokens(
                 model, inputs, args.max_new_tokens
+            )
+            _progress(
+                "{} greedy done: len={} tokens={}".format(
+                    case_tag, len(greedy_tokens), greedy_tokens
+                ),
+                progress_start,
             )
             case_record = {
                 "index": index,
@@ -978,6 +1140,12 @@ def main(argv=None):
                 "greedy_len": len(greedy_tokens),
             }
             if index in detailed_cases:
+                _progress(
+                    "{} capturing detailed stages/prefill+decode logits ...".format(
+                        case_tag
+                    ),
+                    progress_start,
+                )
                 captured = capture_hf_stages(
                     model,
                     inputs,
@@ -995,6 +1163,15 @@ def main(argv=None):
                 )
                 torch.save(captured["payload"], stages_file)
                 write_json(stats_file, captured["stats"])
+                _progress(
+                    "{} detailed stages saved: records={} decode_source={} decode_error={}".format(
+                        case_tag,
+                        len(captured["records"]),
+                        captured.get("decode_source"),
+                        captured.get("decode_error"),
+                    ),
+                    progress_start,
+                )
                 case_record.update(
                     {
                         "detailed": captured["detailed"],
@@ -1009,6 +1186,10 @@ def main(argv=None):
                             "logits_decode_step0"
                         ),
                         "decode_step0_error": captured["decode_error"],
+                        "decode_step0_source": captured.get("decode_source"),
+                        "decode_step0_cached_error": captured.get(
+                            "cached_decode_error"
+                        ),
                         "v_norm_source_checks": v_norm_checks[:8],
                         "v_norm_source_summary": {
                             "total": len(v_norm_checks),
@@ -1054,8 +1235,19 @@ def main(argv=None):
                     )
                     runtime_checks_collected = True
             manifest["cases"].append(case_record)
+            if index not in detailed_cases:
+                _progress(
+                    "{} done ({} cases complete)".format(
+                        case_tag, case_position
+                    ),
+                    progress_start,
+                )
 
         if not runtime_checks_collected:
+            _progress(
+                "collecting P0 runtime checks (probe v_norm sources) ...",
+                progress_start,
+            )
             # Ensure runtime checks exist even if no detailed capture ran.
             probe_index = selected_cases[0] if selected_cases else 0
             _prompt, _messages, probe_inputs, probe_positions = prompt_inputs[
@@ -1076,17 +1268,37 @@ def main(argv=None):
                 if args.b1_case is not None
                 else (selected_cases[0] if selected_cases else 0)
             )
+            _progress(
+                "running B1 v_norm order probe on case {} ...".format(b1_index),
+                progress_start,
+            )
             _prompt, _messages, inputs, position_ids = prompt_inputs[b1_index]
             try:
                 manifest["b1_v_order_probe"] = probe_b1_v_order(
                     model, inputs, position_ids
                 )
                 manifest["b1_v_order_probe"]["case_index"] = b1_index
+                probe_metrics = manifest["b1_v_order_probe"].get("metrics", {})
+                _progress(
+                    "B1 probe done: grade={} max_abs={} top1_mismatch={}/{}".format(
+                        manifest["b1_v_order_probe"].get("grade"),
+                        format_metric(probe_metrics.get("max_abs")),
+                        probe_metrics.get("top1_mismatch_count"),
+                        probe_metrics.get("top1_rows"),
+                    ),
+                    progress_start,
+                )
             except Exception as error:
                 manifest["b1_v_order_probe"] = {
                     "case_index": b1_index,
                     "error": f"{type(error).__name__}: {error}",
                 }
+                _progress(
+                    "B1 probe failed: {}".format(
+                        manifest["b1_v_order_probe"]["error"]
+                    ),
+                    progress_start,
+                )
 
         # Optional sdpa vs eager noise floor on the first detailed case.
         if args.backend_noise_floor and detailed_cases:
@@ -1098,6 +1310,12 @@ def main(argv=None):
             stages_path = sdpa_case.get("stages_file")
             if stages_path and os.path.exists(stages_path):
                 try:
+                    _progress(
+                        "backend noise floor on case {}: loading saved sdpa logits, reloading eager model ...".format(
+                            floor_index
+                        ),
+                        progress_start,
+                    )
                     reference_logits = torch.load(
                         stages_path, map_location="cpu", weights_only=True
                     )["logits_prefill"].float()
@@ -1106,6 +1324,10 @@ def main(argv=None):
                     gc.collect()
                     eager_model, _eager_processor = load_model_and_processor(
                         args.model, args.dtype, "eager"
+                    )
+                    _progress(
+                        "eager model loaded; running prefill ...",
+                        progress_start,
                     )
                     try:
                         eager_kwargs = {
@@ -1141,11 +1363,26 @@ def main(argv=None):
                         "dtype": args.dtype,
                         "metrics": metrics,
                     }
+                    _progress(
+                        "noise floor done: max_abs={} mean_abs={} top1_mismatch={}/{}".format(
+                            format_metric(metrics.get("max_abs")),
+                            format_metric(metrics.get("mean_abs")),
+                            metrics.get("top1_mismatch_count"),
+                            metrics.get("top1_rows"),
+                        ),
+                        progress_start,
+                    )
                 except Exception as error:
                     manifest["backend_noise_floor"] = {
                         "case_index": floor_index,
                         "error": f"{type(error).__name__}: {error}",
                     }
+                    _progress(
+                        "noise floor failed: {}".format(
+                            manifest["backend_noise_floor"]["error"]
+                        ),
+                        progress_start,
+                    )
 
         if model is not None:
             del model
@@ -1155,6 +1392,7 @@ def main(argv=None):
             pass
         gc.collect()
 
+    _progress("writing manifest/report outputs ...", progress_start)
     # Export existing test-compatible greedy reference JSON.
     greedy_reference = {
         str(case["index"]): case["reference_greedy_tokens"]
@@ -1173,10 +1411,11 @@ def main(argv=None):
         encoding="utf-8",
     ) as handle:
         handle.write(report_text)
-    print(
+    _progress(
         "Wrote Phase 0 HF baseline to {} ({} cases, {} detailed)".format(
             output_dir, len(manifest["cases"]), len(detailed_cases)
-        )
+        ),
+        progress_start,
     )
     if not manifest["audit"]["all_ok"]:
         print("WARNING: config/checkpoint audit has mismatches")
