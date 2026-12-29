@@ -136,8 +136,11 @@ infinilm::runtime::Tensor Gemma4UnifiedVisionPatchEmbedder::forward(
     hidden = patch_ln2_->forward(runtime, hidden);
     auto pos_x = lookup_table(runtime, pos_x_table_, position_x);
     auto pos_y = lookup_table(runtime, pos_y_table_, position_y);
-    hidden = add_tensors(runtime, hidden, pos_x);
-    hidden = add_tensors(runtime, hidden, pos_y);
+    // HF sums the factorized x/y positional embeddings first and then adds the
+    // combined positional embedding to the patch hidden states; preserve that
+    // bf16 addition order instead of folding x then y into the hidden state.
+    auto pos = add_tensors(runtime, pos_x, pos_y);
+    hidden = add_tensors(runtime, hidden, pos);
     return pos_norm_->forward(runtime, hidden);
 }
 

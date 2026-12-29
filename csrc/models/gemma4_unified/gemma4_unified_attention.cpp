@@ -263,6 +263,20 @@ Gemma4UnifiedAttention::project_qkv_(infinilm::runtime::Runtime &runtime,
     return {q, k, k};
 }
 
+infinilm::runtime::Tensor Gemma4UnifiedAttention::normalized_values_(
+    infinilm::runtime::Runtime &runtime,
+    const infinilm::runtime::Tensor &k_raw,
+    const infinilm::runtime::Tensor &v_raw,
+    const infinilm::runtime::Shape &shape) const {
+    // HuggingFace Gemma4UnifiedTextAttention computes value_states from the raw
+    // projection output before k_norm and RoPE: v_proj(hidden) for sliding
+    // layers, or the same raw k_proj(hidden) when attention_k_eq_v is enabled
+    // (value_states = v_proj(...) if v_proj is not None else key_states before
+    // k_norm/rope). No-scale v_norm is then applied to that raw tensor.
+    const auto &raw_value = layer_spec_.attention_k_eq_v ? k_raw : v_raw;
+    return v_norm_->forward(runtime, raw_value->view(shape));
+}
+
 infinilm::runtime::Tensor Gemma4UnifiedAttention::forward(
     const infinilm::runtime::Tensor &positions,
     const infinilm::runtime::Tensor &hidden_states,
@@ -294,6 +308,8 @@ infinilm::runtime::Tensor Gemma4UnifiedAttention::forward_static_(
     const auto &dtype = q_raw->dtype();
     auto q = q_raw->view({batch_size, seq_len, num_attention_heads_, head_dim_});
     auto k = k_raw->view({batch_size, seq_len, num_key_value_heads_, head_dim_});
+    auto v = normalized_values_(
+        runtime, k_raw, v_raw, {batch_size, seq_len, num_key_value_heads_, head_dim_});
     // Native RmsNorm providers only accept 2-D/3-D rows; normalize the
     // flattened [batch * seq, heads, head_dim] view and restore 4-D after.
     q = q_norm_->forward(runtime, q->view({batch_size * seq_len, num_attention_heads_, head_dim_}));
@@ -317,13 +333,6 @@ infinilm::runtime::Tensor Gemma4UnifiedAttention::forward_static_(
     rope_->forward(runtime, q, pos_ids, true);
     rope_->forward(runtime, k, pos_ids, true);
 
-    infinilm::runtime::Tensor v;
-    if (layer_spec_.attention_k_eq_v) {
-        v = v_norm_->forward(runtime, k);
-    } else {
-        v = v_raw->view({batch_size, seq_len, num_key_value_heads_, head_dim_});
-        v = v_norm_->forward(runtime, v);
-    }
     (void)dtype;
     const bool visual_mask = layer_spec_.type == LayerType::kSliding && seq_len > 1
                              && forward_context.attn_metadata.multimodal_attention_bias.has_value();
@@ -366,6 +375,8 @@ infinilm::runtime::Tensor Gemma4UnifiedAttention::forward_paged_(
     auto [q_raw, k_raw, v_raw] = project_qkv_(runtime, hidden_states, num_attention_heads_, num_key_value_heads_);
     auto q = q_raw->view({seq_len, num_attention_heads_, head_dim_});
     auto k = k_raw->view({seq_len, num_key_value_heads_, head_dim_});
+    auto v = normalized_values_(
+        runtime, k_raw, v_raw, {seq_len, num_key_value_heads_, head_dim_});
     q = q_norm_->forward(runtime, q);
     k = k_norm_->forward(runtime, k);
 
@@ -382,13 +393,6 @@ infinilm::runtime::Tensor Gemma4UnifiedAttention::forward_paged_(
     rope_->forward(runtime, q, pos_ids, true);
     rope_->forward(runtime, k, pos_ids, true);
 
-    infinilm::runtime::Tensor v;
-    if (layer_spec_.attention_k_eq_v) {
-        v = v_norm_->forward(runtime, k);
-    } else {
-        v = v_raw->view({seq_len, num_key_value_heads_, head_dim_});
-        v = v_norm_->forward(runtime, v);
-    }
     const bool visual_mask = layer_spec_.type == LayerType::kSliding && seq_len > 1
                              && forward_context.attn_metadata.multimodal_attention_bias.has_value();
     if (visual_mask) {

@@ -92,6 +92,12 @@ private:
                  size_t num_heads,
                  size_t num_kv_heads) const;
 
+    infinilm::runtime::Tensor normalized_values_(
+        infinilm::runtime::Runtime &runtime,
+        const infinilm::runtime::Tensor &k_raw,
+        const infinilm::runtime::Tensor &v_raw,
+        const infinilm::runtime::Shape &shape) const;
+
     infinilm::runtime::Tensor masked_prefill_attention_(
         infinilm::runtime::Runtime &runtime,
         const infinilm::runtime::Tensor &q_reshaped,

@@ -301,6 +301,60 @@ void Gemma4UnifiedModel::apply_audio_embeddings(
     }
 }
 
+namespace {
+
+// HF `get_block_sequence_ids_for_mask` groups contiguous vision tokens
+// (mm_token_type_ids == 1/2) into one bidirectional block. Merge adjacent
+// image spans so the sliding mask matches that grouping.
+std::vector<std::pair<size_t, size_t>> merge_visual_spans(const std::vector<size_t> &visual_spans) {
+    std::vector<std::pair<size_t, size_t>> merged;
+    std::vector<std::pair<size_t, size_t>> ranges;
+    for (size_t i = 0; i + 1 < visual_spans.size(); i += 2) {
+        ranges.emplace_back(visual_spans[i], visual_spans[i + 1]);
+    }
+    std::sort(ranges.begin(), ranges.end());
+    for (const auto &range : ranges) {
+        if (!merged.empty() && range.first <= merged.back().second) {
+            merged.back().second = std::max(merged.back().second, range.second);
+        } else {
+            merged.push_back(range);
+        }
+    }
+    return merged;
+}
+
+// Build the additive attention bias directly in the target dtype on host.
+// Allowed positions are:
+//   (i - sliding_window < j <= i) OR (i and j in the same merged visual span)
+// which is HF `AND(sliding_window, OR(causal, blockwise))` for the sliding
+// layers used by `create_masks_for_vision_model`. Writing the host buffer in
+// the final dtype avoids the device `Cast` operator (Mars has no Cast provider).
+template <typename T>
+std::vector<T> build_visual_bias_values(
+    size_t seq_len,
+    size_t sliding_window,
+    const std::vector<std::pair<size_t, size_t>> &spans,
+    T blocked_value) {
+    std::vector<T> mask(seq_len * seq_len, blocked_value);
+    for (size_t qi = 0; qi < seq_len; ++qi) {
+        T *row = mask.data() + qi * seq_len;
+        const size_t first = qi + 1 > sliding_window ? qi + 1 - sliding_window : 0;
+        std::fill(row + first, row + qi + 1, T{0});
+        for (const auto &[start, end] : spans) {
+            if (qi < start) {
+                break;
+            }
+            if (qi < end) {
+                std::fill(row + qi + 1, row + end, T{0});
+                break;
+            }
+        }
+    }
+    return mask;
+}
+
+} // namespace
+
 void Gemma4UnifiedModel::build_visual_attention_bias(
     infinilm::global_state::ForwardContext &forward_context,
     size_t seq_len,
@@ -315,42 +369,34 @@ void Gemma4UnifiedModel::build_visual_attention_bias(
     if (seq_len == 0 || seq_len > 32768) {
         throw std::invalid_argument("gemma4_unified visual attention bias sequence length is unsupported");
     }
-    const float negative_infinity = -std::numeric_limits<float>::infinity();
-    std::vector<float> mask(seq_len * seq_len, negative_infinity);
-    const int64_t window = static_cast<int64_t>(spec_.sliding_window);
-    for (size_t qi = 0; qi < seq_len; ++qi) {
-        const int64_t q = static_cast<int64_t>(qi);
-        const int64_t first = std::max<int64_t>(0, q - window + 1);
-        for (int64_t j = first; j <= q; ++j) {
-            mask[qi * seq_len + static_cast<size_t>(j)] = 0.0f;
-        }
-        for (size_t span_idx = 0; span_idx + 1 < visual_spans.size(); span_idx += 2) {
-            const size_t start = visual_spans[span_idx];
-            const size_t end = visual_spans[span_idx + 1];
-            if (qi >= start && qi < end) {
-                for (size_t j = q + 1; j < end; ++j) {
-                    mask[qi * seq_len + j] = 0.0f;
-                }
-            }
-        }
-    }
+    const auto spans = merge_visual_spans(visual_spans);
     const auto cpu = infinilm::runtime::Device{infinilm::runtime::Device::Type::kCpu};
-    auto host = infinilm::runtime::Tensor::from_blob(
-        mask.data(), {seq_len, seq_len}, infinilm::runtime::DataType::kFloat32, cpu);
-    infinilm::runtime::Tensor device_bias;
+    auto device_bias = infinilm::runtime::Tensor::empty(runtime, {seq_len, seq_len}, dtype_);
     if (dtype_ == infinilm::runtime::DataType::kFloat32) {
-        device_bias = infinilm::runtime::Tensor::empty(runtime, {seq_len, seq_len}, dtype_);
+        auto mask = build_visual_bias_values<float>(
+            seq_len, spec_.sliding_window, spans, -std::numeric_limits<float>::infinity());
+        auto host = infinilm::runtime::Tensor::from_blob(
+            mask.data(), {seq_len, seq_len}, infinilm::runtime::DataType::kFloat32, cpu);
+        device_bias->copy_from(runtime, host);
+        runtime.syncStream();
+    } else if (dtype_ == infinilm::runtime::DataType::kBFloat16) {
+        // -inf in bfloat16 is 0xFF80; zero is 0x0000.
+        auto mask = build_visual_bias_values<uint16_t>(
+            seq_len, spec_.sliding_window, spans, uint16_t{0xFF80});
+        auto host = infinilm::runtime::Tensor::from_blob(
+            mask.data(), {seq_len, seq_len}, infinilm::runtime::DataType::kBFloat16, cpu);
+        device_bias->copy_from(runtime, host);
+        runtime.syncStream();
+    } else if (dtype_ == infinilm::runtime::DataType::kFloat16) {
+        // -inf in float16 is 0xFC00; zero is 0x0000.
+        auto mask = build_visual_bias_values<uint16_t>(
+            seq_len, spec_.sliding_window, spans, uint16_t{0xFC00});
+        auto host = infinilm::runtime::Tensor::from_blob(
+            mask.data(), {seq_len, seq_len}, infinilm::runtime::DataType::kFloat16, cpu);
         device_bias->copy_from(runtime, host);
         runtime.syncStream();
     } else {
-        auto staging = infinilm::runtime::Tensor::empty(runtime, {seq_len, seq_len}, infinilm::runtime::DataType::kFloat32);
-        staging->copy_from(runtime, host);
-        runtime.syncStream();
-        device_bias = infinilm::runtime::Tensor::empty(runtime, {seq_len, seq_len}, dtype_);
-        infinilm::execution::submit<infini::ops::Cast>(
-            runtime, infinilm::execution::RecordingPolicy::DeviceOnly,
-            infini::ops::Cast::DefaultConfig(runtime.device().type()), staging, device_bias);
-        runtime.syncStream();
+        throw std::invalid_argument("gemma4_unified visual attention bias dtype is unsupported");
     }
     forward_context.attn_metadata.multimodal_attention_bias = std::move(device_bias);
 }
@@ -366,6 +412,7 @@ infinilm::runtime::Tensor Gemma4UnifiedModel::forward(
     if (!language_model_->is_first_stage()) {
         return language_model_->forward(input, forward_context);
     }
+    forward_context.attn_metadata.multimodal_attention_bias.reset();
     auto inputs_embeds = language_model_->embed_tokens(input.input_ids.value(), forward_context);
     if (inputs_embeds->device() != runtime.device()) {
         throw std::invalid_argument("gemma4_unified embeddings must stay on the runtime device");
