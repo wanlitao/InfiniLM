@@ -439,59 +439,37 @@ infinilm::runtime::Tensor Gemma4UnifiedForConditionalGeneration::apply_logit_sof
         return logits;
     }
     const double cap = *spec_.final_logit_softcapping;
-    const auto input_dtype = logits->dtype();
-    const auto compute_dtype = infinilm::runtime::DataType::kFloat32;
-    auto compute_input = logits;
-    if (input_dtype != compute_dtype) {
-        compute_input = infinilm::runtime::Tensor::empty(runtime, logits->shape(), compute_dtype);
-        infinilm::execution::submit<infini::ops::Cast>(
-            runtime, infinilm::execution::RecordingPolicy::DeviceOnly,
-            infini::ops::Cast::DefaultConfig(runtime.device().type()), logits, compute_input);
-    }
+    const auto dtype = logits->dtype();
+    // Mars/C550 has no Cast provider for device tensors; compute the same
+    // bf16 softcap directly in the logits dtype (also matching HF's dtype):
+    //   cap * tanh(x / cap) = (2 * cap) * sigmoid(2 * x / cap) - cap
     auto scalar_fill = [&](double value) {
-        auto scalar = infinilm::runtime::Tensor::empty(runtime, {1, 1, 1}, compute_dtype);
+        auto scalar = infinilm::runtime::Tensor::empty(runtime, {1, 1, 1}, dtype);
         infinilm::execution::submit<infini::ops::Fill>(
             runtime, infinilm::execution::RecordingPolicy::DeviceOnly,
             infini::ops::Fill::DefaultConfig(runtime.device().type()), scalar, value, scalar);
         return scalar;
     };
-    auto input_scale = scalar_fill(1.0 / cap);
-    auto scaled = infinilm::runtime::Tensor::empty(runtime, compute_input->shape(), compute_dtype);
+    auto input_scale = scalar_fill(2.0 / cap);
+    auto scaled = infinilm::runtime::Tensor::empty(runtime, logits->shape(), dtype);
     infinilm::execution::submit<infini::ops::Mul>(
         runtime, infinilm::execution::RecordingPolicy::DeviceOnly,
-        infini::ops::Mul::DefaultConfig(runtime.device().type()), compute_input, input_scale, scaled);
-    auto doubled_input_scale = scalar_fill(2.0);
-    auto doubled_input = infinilm::runtime::Tensor::empty(runtime, scaled->shape(), compute_dtype);
-    infinilm::execution::submit<infini::ops::Mul>(
-        runtime, infinilm::execution::RecordingPolicy::DeviceOnly,
-        infini::ops::Mul::DefaultConfig(runtime.device().type()), scaled, doubled_input_scale, doubled_input);
-    auto sigmoid = infinilm::runtime::Tensor::empty(runtime, doubled_input->shape(), compute_dtype);
+        infini::ops::Mul::DefaultConfig(runtime.device().type()), logits, input_scale, scaled);
+    auto sigmoid = infinilm::runtime::Tensor::empty(runtime, logits->shape(), dtype);
     infinilm::execution::submit<infini::ops::Sigmoid>(
         runtime, infinilm::execution::RecordingPolicy::DeviceOnly,
-        infini::ops::Sigmoid::DefaultConfig(runtime.device().type()), doubled_input, sigmoid);
-    auto two_scale = scalar_fill(2.0);
-    auto doubled = infinilm::runtime::Tensor::empty(runtime, sigmoid->shape(), compute_dtype);
+        infini::ops::Sigmoid::DefaultConfig(runtime.device().type()), scaled, sigmoid);
+    auto output_scale = scalar_fill(2.0 * cap);
+    auto shifted = infinilm::runtime::Tensor::empty(runtime, logits->shape(), dtype);
     infinilm::execution::submit<infini::ops::Mul>(
         runtime, infinilm::execution::RecordingPolicy::DeviceOnly,
-        infini::ops::Mul::DefaultConfig(runtime.device().type()), sigmoid, two_scale, doubled);
-    auto offset = scalar_fill(-1.0);
-    auto tanh_value = infinilm::runtime::Tensor::empty(runtime, doubled->shape(), compute_dtype);
+        infini::ops::Mul::DefaultConfig(runtime.device().type()), sigmoid, output_scale, shifted);
+    auto offset = scalar_fill(-cap);
+    auto capped = infinilm::runtime::Tensor::empty(runtime, logits->shape(), dtype);
     infinilm::execution::submit<infini::ops::Add>(
         runtime, infinilm::execution::RecordingPolicy::DeviceOnly,
-        infini::ops::Add::DefaultConfig(runtime.device().type()), doubled, offset, tanh_value);
-    auto cap_scale = scalar_fill(cap);
-    auto capped = infinilm::runtime::Tensor::empty(runtime, tanh_value->shape(), compute_dtype);
-    infinilm::execution::submit<infini::ops::Mul>(
-        runtime, infinilm::execution::RecordingPolicy::DeviceOnly,
-        infini::ops::Mul::DefaultConfig(runtime.device().type()), tanh_value, cap_scale, capped);
-    if (input_dtype == compute_dtype) {
-        return capped;
-    }
-    auto output = infinilm::runtime::Tensor::empty(runtime, logits->shape(), input_dtype);
-    infinilm::execution::submit<infini::ops::Cast>(
-        runtime, infinilm::execution::RecordingPolicy::DeviceOnly,
-        infini::ops::Cast::DefaultConfig(runtime.device().type()), capped, output);
-    return output;
+        infini::ops::Add::DefaultConfig(runtime.device().type()), shifted, offset, capped);
+    return capped;
 }
 
 infinilm::InfinilmModel::Output Gemma4UnifiedForConditionalGeneration::forward(
